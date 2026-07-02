@@ -1,0 +1,173 @@
+﻿双 ESP32 远程脚本系统 – 开发文档
+1. 工作原理
+主机（主 ESP32）：运行 Arduino 代码，负责所有硬件外设（TFT 屏幕、SD 卡、音频、按键等），并实现一个 TCP 服务器。主机在接收到从机脚本后，解析 JSON 命令执行绘图、读文件等操作，并返回结果。
+
+从机（从 ESP32）：运行 MicroPython 固件，创建 WiFi AP（ESP32_Slave），监听 TCP 端口 9999。它接收主机发送的 Python 脚本文件，然后执行该脚本。脚本中通过 host 对象调用主机的功能（如画图、显示文字、获取按键等）。
+
+通信协议：基于 TCP，消息为 JSON 格式，以换行符 \n 分隔。主要流程：
+
+主机主动连接从机 AP，建立 TCP 连接。
+握手：主机发送 {"type":"handshake"} → 从机回复 {"type":"handshake_resp","data":{"status":"ok"}}。
+文件传输：主机将脚本分块发送（file_start, file_data 块, file_end），从机边收边写入 Flash。
+运行：主机发送 {"type":"run"}，从机回复 {"type":"run_resp","status":"running"}，然后执行脚本。
+脚本执行期间，从机可通过 host 对象发送外设请求（periph_req），主机处理后回复 periph_resp。
+脚本结束，从机发送 {"type":"done"}，关闭连接。
+2. 从机端（MicroPython）可用 API
+脚本中全局对象 host 提供以下方法（已实现）：
+
+2.1 基础绘图
+方法	说明	参数示例
+host.clear_screen(color)	清屏	"0x0000"
+host.fill_rect(x, y, w, h, color)	填充矩形	10, 10, 100, 100, "0xFF00"
+host.draw_pixel(x, y, color)	画点	50, 50, "0xFFFF"
+host.draw_line(x0,y0,x1,y1,color)	画线	0,0,100,100,"0xFFFF"
+host.draw_circle(x,y,r,color)	空心圆	120,120,30,"0xF800"
+host.fill_circle(x,y,r,color)	实心圆	120,120,30,"0x07E0"
+host.draw_rect(x,y,w,h,color)	空心矩形	10,10,50,50,"0xFFFF"
+host.fill_round_rect(...)	圆角矩形（实心）	见代码
+2.2 文字与字体
+方法	说明	参数示例
+host.display_text(x, y, text, color, bgcolor)	显示文本	10,20,"Hello","0xFFFF","0x0000"
+host.set_hanzi_font(font_name)	设置中文字体	"FONT_15x16"（可选 FONT_11x12,FONT_24x24,FONT_32x32）
+host.set_ascii_font(font_name)	设置英文字体	"FONT_ASCII_8x16"（可选 FONT_ASCII_5x7,FONT_ASCII_12x24,FONT_ASCII_16x32）
+host.get_text_width(text)	获取文本宽度（像素）	"Hello" → 返回数字字符串
+注：特殊的，若当背景色为“0x1145”时为透明。获取文本宽度是根据目前所用中英文字体决定的，默认为15x16和8x16
+2.3 文件与 SD 卡
+方法	说明	返回值
+host.read_file(path)	读取文本文件内容	文件内容或 "error"
+host.write_file(path, content)	写入文本文件	"ok" 或 "error"
+host.list_dir(path)	列出目录下条目	JSON 数组字符串，如 ["a.txt","b"]
+host.mkdir(path)	创建目录	"ok" / "error"
+host.remove_file(path)	删除文件	"ok" / "error"
+host.rename_file(old, new)	重命名	"ok" / "error"
+host.file_exists(path)	检查文件是否存在	"true" / "false"
+2.4 系统信息与控制
+方法	说明
+host.get_free_heap()	返回主机剩余堆内存（字节）
+host.get_cpu_freq()	返回主机 CPU 频率（MHz）
+host.restart()	重启主机（谨慎使用）
+host.print(text)	将文本发送到主机串口（调试用，建议使用print打印到从机串口而不是主机串口）
+2.5 按钮输入（轮询）
+方法	说明	返回值
+host.get_button()	查询主机按键状态（非阻塞）	短按时返回 "UP"/"DOWN"/"LEFT"/"RIGHT"/"OK"/"CANCEL"；长按返回对应 "_LONG" 后缀；无按键返回空字符串 ""。
+使用示例：
+
+btn = host.get_button()
+if btn == "UP":
+    host.print("上键被按下")
+elif btn == "OK_LONG":
+    host.print("长按OK")
+
+2.6 批量命令（高效绘图）
+方法	说明
+host.batch(commands)	一次性发送多条绘图命令。commands 是列表，每个元素为 (action, params) 元组。
+
+cmds = [
+    ('fillRect', [10,10,50,50,'0xFF00']),
+    ('displayText', [20,20,'Hi','0xFFFF','0x0000'])
+]
+host.batch(cmds)
+
+2.7显示JPG图片
+方法   说明    返回值
+host.draw_jpg(path, x, y)  在坐标(x,y)处显示目录为path的图片    "ok"/"error: file not found"
+
+3. 主机端（Arduino）已支持的 action 列表
+在 runScriptOnSlave 函数的 periph_req 处理中，已实现以下 action（对应上述从机 API）：
+
+clearScreen, fillRect, drawPixel, drawLine, drawCircle, fillCircle, drawRect, fillRoundRect
+
+displayText, setHanziFont, setAsciiFont, getTextWidth
+
+readFile, writeFile, listDir, mkdir, removeFile, renameFile, fileExists
+
+getFreeHeap, getCpuFreq, restart
+
+print, get_button
+
+batch（批量命令）
+
+drawJPG
+
+4. 编写脚本注意事项
+4.1 颜色格式
+所有颜色使用 RGB565 十六进制字符串，例如：
+
+红色 "0xF800"
+
+绿色 "0x07E0"
+
+蓝色 "0x001F"
+
+黑色 "0x0000"
+
+白色 "0xFFFF"
+
+透明 "0x1145"
+
+4.2 性能优化
+批量发送：对于连续多个绘图操作（如重绘整个游戏界面），请使用 host.batch() 打包后一次性发送，避免大量往返延迟。注意不要一次发送太多命令（例如一次发送100个），否则两边都处理不过来。
+
+局部刷新：移动小物体时，只发送清除旧位置和绘制新位置的命令，不要全屏重绘。
+
+减少命令数量：将相邻同色矩形合并为一个大矩形（如用 fillRect 画背景），避免逐像素或逐格绘制。
+
+4.3 按键处理
+主机按键状态通过 host.get_button() 查询，每次调用立即返回当前按键（下降沿触发一次）。不需要手动清除标志，主机端已自动清除。
+
+建议在主循环中加入 time.sleep_ms(20) 避免过度轮询。
+
+4.4 文件传输
+从机接收大文件时采用边收边写方式，不会内存溢出。
+
+主机发送文件时块大小 CHUNK_SIZE 建议 256~512 字节，每块后加 delay(5) 防止拥塞。
+
+若传输经常中断，可增加 waitForAck 的超时时间（例如 15 秒）。
+
+4.5 错误处理
+脚本中调用主机功能可能因网络超时或参数错误抛出异常，建议用 try-except 捕获并打印。
+
+主机会在 JSON 解析失败时打印错误，但不影响连接。
+
+5. 示例：简单图形程序
+
+import time
+
+# 清屏
+host.clear_screen("0x0000")
+# 绘制矩形
+host.fill_rect(10, 10, 100, 100, "0xFF00")
+# 显示文字
+host.display_text(20, 20, "Hello, ESP32!", "0xFFFF", "0x0000")
+
+for i in range(10):
+    host.draw_pixel(120 + i, 120, "0xF800")
+    time.sleep_ms(100)
+
+# 获取按键并打印
+btn = host.get_button()
+host.print("Button pressed: " + btn)
+6. 常见问题
+Q: 从机脚本运行后屏幕不更新？
+A: 检查是否忘记调用 host.batch()（如果使用批量）或是否命令参数格式错误。建议先运行简单的单条命令测试。
+
+Q: 文件传输到一半失败？
+A: 可能网络干扰或块大小过大。减小 CHUNK_SIZE 到 256，增加超时时间。
+
+Q: 脚本执行时提示内存不足？
+A: 脚本太大或存在内存泄漏。尝试拆分模块或使用 .mpy 预编译格式。
+
+Q: 主机按键无响应？
+A: 确认从机正确调用 host.get_button()，且主机端 get_button action 实现正确（读取 buttonPressed 数组）。
+
+Q: 批量命令 batch 无效？
+A: 确保主机端 batch 分支已经实现，并且命令列表格式正确（每个元素是 (action, params) 元组，params 为列表）。
+
+7. 扩展建议
+增加更多外设控制（如舵机、传感器、红外发射）只需在主机端添加对应的 action 处理函数，并在从机 API 中封装。
+
+提高绘图效率：主机端实现 drawBitmap 或 drawJpg 批量绘制位图。
+
+增强按键功能：支持组合键、按键重复触发等。
+
+使用 WebREPL 或其他方式直接上传脚本到从机，而不通过主机传输。
